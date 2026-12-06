@@ -1,26 +1,66 @@
 "use client";
 
-import { useState, useEffect, useMemo, useRef, useCallback } from "react";
-import { UserProfile, UserRole, UserStatus } from "../../lib/types";
+import { useState, useEffect, useMemo, useCallback } from "react";
+import { RoleRequest, UserProfile, UserRole, UserStatus } from "../../lib/types";
 import { supabase } from "../../lib/supabase";
 import { useAuth } from "../../context/AuthContext";
 import { useLanguage } from "../../i18n/LanguageContext";
+import { AddUserModal } from "./AddUserModal";
+import { EditUserModal } from "./EditUserModal";
+
+const ROLE_OPTIONS: { value: UserRole; icon: string }[] = [
+  { value: "admin", icon: "shield" },
+  { value: "broker", icon: "business_center" },
+  { value: "agent", icon: "support_agent" },
+  { value: "viewer", icon: "visibility" },
+];
+
+const ROLE_ICON_MAP: Record<UserRole, string> = {
+  admin: "shield",
+  broker: "business_center",
+  agent: "support_agent",
+  viewer: "visibility",
+};
 
 export const AdminUsersView = () => {
   const { dict } = useLanguage();
   const { user: currentUser, updateUserRole } = useAuth();
   const [users, setUsers] = useState<UserProfile[]>([]);
+  const [pendingRequests, setPendingRequests] = useState<RoleRequest[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
   const [selectedTab, setSelectedTab] = useState<"all" | UserRole>("all");
   const [openDropdownId, setOpenDropdownId] = useState<string | null>(null);
   const [updatingId, setUpdatingId] = useState<string | null>(null);
+  const [processingRequestId, setProcessingRequestId] = useState<string | null>(null);
+  const [isAddModalOpen, setIsAddModalOpen] = useState(false);
+  const [editingUser, setEditingUser] = useState<UserProfile | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
-  const dropdownRef = useRef<HTMLDivElement>(null);
 
-  const fetchUsers = useCallback(async () => {
+  const showToast = useCallback((message: string) => {
+    setToastMessage(message);
+    setTimeout(() => setToastMessage(null), 3500);
+  }, []);
+
+  const fetchPendingRequests = useCallback(async () => {
     try {
-      setLoading(true);
+      const { data, error } = await supabase
+        .from("role_requests")
+        .select("*, user_roles(email, full_name, avatar_url, role)")
+        .eq("status", "pending")
+        .order("created_at", { ascending: false });
+
+      if (!error && data) {
+        setPendingRequests(data as RoleRequest[]);
+      }
+    } catch {
+      // Tabla opcional hasta ejecutar setup-role-requests.sql
+    }
+  }, []);
+
+  const fetchUsers = useCallback(async (withSpinner = true) => {
+    try {
+      if (withSpinner) setLoading(true);
       const { data, error } = await supabase
         .from("user_roles")
         .select("*")
@@ -28,7 +68,6 @@ export const AdminUsersView = () => {
 
       if (error) {
         console.error("[AdminUsersView] Error fetching users:", error.message);
-        // Fallback: If table is empty or error, use current authenticated user
         if (currentUser) {
           setUsers([
             {
@@ -60,17 +99,34 @@ export const AdminUsersView = () => {
   }, [currentUser]);
 
   useEffect(() => {
-    fetchUsers();
-  }, [fetchUsers]);
+    let active = true;
+    (async () => {
+      if (!active) return;
+      await Promise.all([fetchUsers(false), fetchPendingRequests()]);
+    })();
+    return () => {
+      active = false;
+    };
+  }, [fetchUsers, fetchPendingRequests]);
 
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {
-      if (dropdownRef.current && !dropdownRef.current.contains(event.target as Node)) {
+      const target = event.target as Element | null;
+      if (!target?.closest("[data-role-dropdown]")) {
+        setOpenDropdownId(null);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
         setOpenDropdownId(null);
       }
     };
     document.addEventListener("mousedown", handleClickOutside);
-    return () => document.removeEventListener("mousedown", handleClickOutside);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handleClickOutside);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
   }, []);
 
   const handleRoleChange = async (userId: string, newRole: UserRole, newStatus?: UserStatus) => {
@@ -79,7 +135,6 @@ export const AdminUsersView = () => {
       setOpenDropdownId(null);
       await updateUserRole(userId, newRole, newStatus);
 
-      // Local optimistic update
       setUsers((prev) =>
         prev.map((u) =>
           u.id === userId
@@ -88,15 +143,98 @@ export const AdminUsersView = () => {
         )
       );
 
-      setToastMessage(dict.admin.users.successUpdate);
-      setTimeout(() => setToastMessage(null), 3500);
+      showToast(dict.admin.users.successUpdate);
     } catch (err) {
-      console.error("[AdminUsersView] Error changing role:", err);
-      setToastMessage(dict.admin.users.errorUpdate);
-      setTimeout(() => setToastMessage(null), 3500);
+      const supaErr = err as { code?: string; message?: string; details?: string } | null;
+      console.error("[AdminUsersView] Error changing role:", {
+        code: supaErr?.code,
+        message: supaErr?.message,
+        details: supaErr?.details,
+      });
+      const detail =
+        supaErr?.code === "42501" && supaErr?.message
+          ? supaErr.message
+          : dict.admin.users.errorUpdate;
+      showToast(detail);
     } finally {
       setUpdatingId(null);
     }
+  };
+
+  const handleApproveRequest = async (req: RoleRequest) => {
+    try {
+      setProcessingRequestId(req.id);
+      await updateUserRole(req.user_id, req.requested_role);
+
+      const { error } = await supabase
+        .from("role_requests")
+        .update({
+          status: "approved",
+          reviewed_by: currentUser?.id ?? null,
+          reviewed_at: new Date().toISOString(),
+        })
+        .eq("id", req.id);
+
+      if (error) throw error;
+
+      setUsers((prev) =>
+        prev.map((u) =>
+          u.id === req.user_id ? { ...u, role: req.requested_role } : u
+        )
+      );
+      setPendingRequests((prev) => prev.filter((item) => item.id !== req.id));
+      showToast(dict.admin.users.requests.successApprove);
+    } catch (err) {
+      const supaErr = err as { code?: string; message?: string; details?: string } | null;
+      console.error("[AdminUsersView] Error approving request:", {
+        code: supaErr?.code,
+        message: supaErr?.message,
+        details: supaErr?.details,
+      });
+      const detail =
+        supaErr?.code === "42501" && supaErr?.message
+          ? supaErr.message
+          : dict.admin.users.requests.errorAction;
+      showToast(detail);
+    } finally {
+      setProcessingRequestId(null);
+    }
+  };
+
+  const handleRejectRequest = async (req: RoleRequest) => {
+    try {
+      setProcessingRequestId(req.id);
+      const { error } = await supabase
+        .from("role_requests")
+        .update({
+          status: "rejected",
+          reviewed_by: currentUser?.id ?? null,
+          reviewed_at: new Date().toISOString(),
+        })
+        .eq("id", req.id);
+
+      if (error) throw error;
+
+      setPendingRequests((prev) => prev.filter((item) => item.id !== req.id));
+      showToast(dict.admin.users.requests.successReject);
+    } catch (err) {
+      console.error("[AdminUsersView] Error rejecting request:", err);
+      showToast(dict.admin.users.requests.errorAction);
+    } finally {
+      setProcessingRequestId(null);
+    }
+  };
+
+  const handleUserCreated = (newUser: UserProfile) => {
+    setUsers((prev) => [newUser, ...prev.filter((u) => u.id !== newUser.id)]);
+    showToast(dict.admin.users.addModal.successCreate);
+  };
+
+  const handleUserUpdated = (updatedUser: UserProfile) => {
+    setUsers((prev) =>
+      prev.map((u) => (u.id === updatedUser.id ? updatedUser : u))
+    );
+    showToast(dict.admin.users.editModal.successUpdate);
   };
 
   const filteredUsers = useMemo(() => {
@@ -168,7 +306,24 @@ export const AdminUsersView = () => {
   };
 
   return (
-    <div className="space-y-6 animate-fade-in" ref={dropdownRef}>
+    <div className="space-y-6 animate-fade-in">
+      {isAddModalOpen && (
+        <AddUserModal
+          isOpen={isAddModalOpen}
+          onClose={() => setIsAddModalOpen(false)}
+          onUserCreated={handleUserCreated}
+        />
+      )}
+
+      {editingUser && (
+        <EditUserModal
+          user={editingUser}
+          isSelf={currentUser?.id === editingUser.id}
+          onClose={() => setEditingUser(null)}
+          onUserUpdated={handleUserUpdated}
+        />
+      )}
+
       {/* Toast Notification */}
       {toastMessage && (
         <div className="fixed bottom-6 right-6 z-50 bg-nordic text-white px-5 py-3 rounded-xl shadow-dropdown flex items-center gap-3 text-sm animate-fade-in-up">
@@ -204,7 +359,10 @@ export const AdminUsersView = () => {
           <div className="flex items-center gap-3">
             <button
               type="button"
-              onClick={fetchUsers}
+              onClick={() => {
+                fetchUsers();
+                fetchPendingRequests();
+              }}
               title="Recargar usuarios"
               className="p-2.5 border border-nordic/10 dark:border-white/10 rounded-lg bg-white dark:bg-[#152e2a] text-nordic/70 dark:text-gray-300 hover:text-mosque hover:bg-hint-green/20 transition-colors shadow-soft cursor-pointer"
             >
@@ -212,6 +370,7 @@ export const AdminUsersView = () => {
             </button>
             <button
               type="button"
+              onClick={() => setIsAddModalOpen(true)}
               className="inline-flex items-center justify-center px-4 py-2.5 border border-mosque text-sm font-medium rounded-lg text-mosque dark:text-[#06f9d0] dark:border-[#06f9d0]/60 bg-transparent hover:bg-mosque hover:text-white dark:hover:bg-mosque dark:hover:text-white focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-mosque transition-colors whitespace-nowrap cursor-pointer shadow-sm"
             >
               <span className="material-icons text-lg mr-2">add</span>
@@ -220,6 +379,95 @@ export const AdminUsersView = () => {
           </div>
         </div>
       </div>
+
+      {/* Pending Role Requests */}
+      {pendingRequests.length > 0 && (
+        <div className="rounded-xl border border-amber-200 dark:border-amber-700/40 bg-amber-50/70 dark:bg-amber-950/20 p-4 sm:p-5 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5">
+              <span className="material-icons text-amber-600 dark:text-amber-400">
+                pending_actions
+              </span>
+              <div>
+                <h3 className="text-sm font-bold text-nordic dark:text-white flex items-center gap-2">
+                  <span>{dict.admin.users.requests.title}</span>
+                  <span className="px-2 py-0.5 text-[11px] font-bold rounded-full bg-amber-500 text-white">
+                    {pendingRequests.length}
+                  </span>
+                </h3>
+                <p className="text-xs text-nordic/60 dark:text-gray-400">
+                  {dict.admin.users.requests.subtitle}
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div className="space-y-2">
+            {pendingRequests.map((req) => {
+              const isProcessing = processingRequestId === req.id;
+              const reqUser = req.user_roles;
+              return (
+                <div
+                  key={req.id}
+                  className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-lg bg-white dark:bg-[#152e2a] border border-nordic/10 dark:border-white/10 p-3.5"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-sm font-semibold text-nordic dark:text-white truncate">
+                        {reqUser?.full_name || reqUser?.email || req.user_id.slice(0, 8)}
+                      </span>
+                      {reqUser?.email && (
+                        <span className="text-xs text-nordic/60 dark:text-gray-400 truncate">
+                          ({reqUser.email})
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 mt-1 text-xs">
+                      <span className="text-nordic/60 dark:text-gray-400">
+                        {dict.admin.users.roles[req.previous_role]}
+                      </span>
+                      <span className="material-icons text-[14px] text-mosque">
+                        arrow_forward
+                      </span>
+                      <span className="font-semibold text-mosque dark:text-[#06f9d0]">
+                        {dict.admin.users.requests.requestedRole}:{" "}
+                        {dict.admin.users.roles[req.requested_role]}
+                      </span>
+                    </div>
+                    <p className="text-xs text-nordic/60 dark:text-gray-400 mt-1">
+                      <span className="font-medium">{dict.admin.users.requests.reason}:</span>{" "}
+                      {req.reason || dict.admin.users.requests.noReason}
+                    </p>
+                  </div>
+
+                  <div className="flex items-center gap-2 self-end sm:self-center">
+                    <button
+                      type="button"
+                      disabled={isProcessing}
+                      onClick={() => handleRejectRequest(req)}
+                      className="px-3 py-1.5 rounded-lg border border-red-200 dark:border-red-800/50 text-xs font-semibold text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      {isProcessing
+                        ? dict.admin.users.requests.rejecting
+                        : dict.admin.users.requests.reject}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isProcessing}
+                      onClick={() => handleApproveRequest(req)}
+                      className="px-3 py-1.5 rounded-lg bg-mosque hover:bg-mosque/90 text-white text-xs font-semibold shadow-sm transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      {isProcessing
+                        ? dict.admin.users.requests.approving
+                        : dict.admin.users.requests.approve}
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* Tabs */}
       <div className="flex gap-2 sm:gap-6 border-b border-nordic/10 dark:border-white/10 overflow-x-auto pb-px">
@@ -372,20 +620,43 @@ export const AdminUsersView = () => {
                   </div>
                 </div>
 
-                {/* Actions / Change Role Dropdown */}
-                <div className="col-span-12 md:col-span-2 w-full flex justify-end relative">
+                {/* Actions / Edit & Change Role Dropdown */}
+                <div
+                  data-role-dropdown
+                  className="col-span-12 md:col-span-2 w-full flex items-center justify-end gap-2 relative"
+                >
                   <button
+                    type="button"
+                    onClick={() => {
+                      setOpenDropdownId(null);
+                      setEditingUser(u);
+                    }}
+                    title={dict.admin.users.editUser}
+                    aria-label={`${dict.admin.users.editUser}: ${u.full_name || u.email}`}
+                    className="inline-flex items-center justify-center p-1.5 border border-nordic/15 dark:border-white/10 rounded-lg bg-white dark:bg-[#1a3833] text-nordic/70 dark:text-gray-300 hover:border-mosque hover:text-mosque transition-all shadow-sm cursor-pointer"
+                  >
+                    <span className="material-icons text-[16px]">edit</span>
+                  </button>
+
+                  <button
+                    type="button"
                     disabled={isUpdating}
+                    title={dict.admin.users.changeRole}
+                    aria-label={`${dict.admin.users.changeRole}: ${dict.admin.users.roles[u.role]}`}
+                    aria-expanded={isDropdownOpen}
                     onClick={() =>
                       setOpenDropdownId(isDropdownOpen ? null : u.id)
                     }
-                    className={`inline-flex items-center px-3.5 py-1.5 border text-xs font-semibold rounded-lg shadow-sm transition-all w-full md:w-auto justify-center gap-1 cursor-pointer ${
+                    className={`inline-flex items-center px-3 py-1.5 border text-xs font-semibold rounded-lg shadow-sm transition-all w-full md:w-auto justify-center gap-1.5 cursor-pointer disabled:opacity-60 ${
                       isDropdownOpen
                         ? "bg-mosque text-white border-mosque shadow-md"
                         : "border-nordic/15 dark:border-white/10 bg-white dark:bg-[#1a3833] text-nordic dark:text-white hover:border-mosque hover:text-mosque"
                     }`}
                   >
-                    <span>{dict.admin.users.changeRole}</span>
+                    <span className="material-icons text-[15px]">
+                      {ROLE_ICON_MAP[u.role]}
+                    </span>
+                    <span className="truncate">{dict.admin.users.roles[u.role]}</span>
                     <span className="material-icons text-[16px]">
                       {isDropdownOpen ? "expand_less" : "expand_more"}
                     </span>
@@ -393,64 +664,63 @@ export const AdminUsersView = () => {
 
                   {/* Dropdown Menu */}
                   {isDropdownOpen && (
-                    <div className="absolute top-full right-0 mt-2 w-52 rounded-xl shadow-dropdown bg-white dark:bg-[#152e2a] border border-nordic/10 dark:border-white/10 focus:outline-none overflow-hidden z-50 origin-top-right animate-fade-in-down py-1">
-                      <div className="px-3 py-1.5 text-[10px] font-bold uppercase tracking-wider text-nordic/40 dark:text-gray-500 border-b border-nordic/5 dark:border-white/5">
-                        Seleccionar Rol
+                    <div className="absolute top-full right-0 mt-2 w-56 rounded-xl shadow-dropdown bg-white dark:bg-[#152e2a] border border-nordic/10 dark:border-white/10 focus:outline-none overflow-hidden z-50 origin-top-right animate-fade-in-down py-1">
+                      <div className="px-3 py-1.5 text-[10px] font-bold uppercase tracking-wider text-nordic/40 dark:text-gray-400 border-b border-nordic/5 dark:border-white/5 flex items-center justify-between">
+                        <span>{dict.admin.users.selectRole}</span>
+                        <span className="text-mosque dark:text-[#06f9d0]">
+                          {dict.admin.users.roles[u.role]}
+                        </span>
                       </div>
 
-                      <button
-                        onClick={() => handleRoleChange(u.id, "admin")}
-                        className={`group w-full flex items-center px-4 py-2.5 text-xs text-left transition-colors cursor-pointer ${
-                          u.role === "admin"
-                            ? "bg-mosque/10 text-mosque font-bold"
-                            : "text-nordic dark:text-gray-200 hover:bg-hint-green/30 dark:hover:bg-white/5"
-                        }`}
-                      >
-                        <span className="material-icons text-sm mr-2.5 text-mosque">shield</span>
-                        <span>{dict.admin.users.roles.admin}</span>
-                      </button>
-
-                      <button
-                        onClick={() => handleRoleChange(u.id, "broker")}
-                        className={`group w-full flex items-center px-4 py-2.5 text-xs text-left transition-colors cursor-pointer ${
-                          u.role === "broker"
-                            ? "bg-mosque/10 text-mosque font-bold"
-                            : "text-nordic dark:text-gray-200 hover:bg-hint-green/30 dark:hover:bg-white/5"
-                        }`}
-                      >
-                        <span className="material-icons text-sm mr-2.5 text-nordic/50 group-hover:text-mosque">
-                          business_center
-                        </span>
-                        <span>{dict.admin.users.roles.broker}</span>
-                      </button>
-
-                      <button
-                        onClick={() => handleRoleChange(u.id, "agent")}
-                        className={`group w-full flex items-center px-4 py-2.5 text-xs text-left transition-colors cursor-pointer ${
-                          u.role === "agent"
-                            ? "bg-mosque/10 text-mosque font-bold"
-                            : "text-nordic dark:text-gray-200 hover:bg-hint-green/30 dark:hover:bg-white/5"
-                        }`}
-                      >
-                        <span className="material-icons text-sm mr-2.5 text-nordic/50 group-hover:text-mosque">
-                          support_agent
-                        </span>
-                        <span>{dict.admin.users.roles.agent}</span>
-                      </button>
-
-                      <button
-                        onClick={() => handleRoleChange(u.id, "viewer")}
-                        className={`group w-full flex items-center px-4 py-2.5 text-xs text-left transition-colors cursor-pointer ${
-                          u.role === "viewer"
-                            ? "bg-mosque/10 text-mosque font-bold"
-                            : "text-nordic dark:text-gray-200 hover:bg-hint-green/30 dark:hover:bg-white/5"
-                        }`}
-                      >
-                        <span className="material-icons text-sm mr-2.5 text-nordic/50 group-hover:text-mosque">
-                          visibility
-                        </span>
-                        <span>{dict.admin.users.roles.viewer}</span>
-                      </button>
+                      {ROLE_OPTIONS.map((option) => {
+                        const isSelected = u.role === option.value;
+                        const isProtectedSelf = isSelf && option.value !== "admin";
+                        return (
+                          <button
+                            key={option.value}
+                            type="button"
+                            disabled={isProtectedSelf}
+                            title={
+                              isProtectedSelf
+                                ? dict.admin.users.selfRoleProtected
+                                : undefined
+                            }
+                            aria-current={isSelected ? "true" : undefined}
+                            onClick={() => {
+                              if (isSelected) {
+                                setOpenDropdownId(null);
+                                return;
+                              }
+                              handleRoleChange(u.id, option.value);
+                            }}
+                            className={`group w-full flex items-center px-4 py-2.5 text-xs text-left transition-colors ${
+                              isProtectedSelf
+                                ? "opacity-45 cursor-not-allowed text-nordic/50 dark:text-gray-500"
+                                : isSelected
+                                ? "bg-mosque/15 dark:bg-mosque/30 text-mosque dark:text-[#06f9d0] font-bold cursor-pointer"
+                                : "text-nordic dark:text-gray-200 hover:bg-hint-green/30 dark:hover:bg-white/5 cursor-pointer"
+                            }`}
+                          >
+                            <span
+                              className={`material-icons text-sm mr-2.5 ${
+                                isSelected
+                                  ? "text-mosque dark:text-[#06f9d0]"
+                                  : "text-nordic/50 dark:text-gray-400 group-hover:text-mosque"
+                              }`}
+                            >
+                              {option.icon}
+                            </span>
+                            <span className="flex-1">
+                              {dict.admin.users.roles[option.value]}
+                            </span>
+                            {isSelected && (
+                              <span className="material-icons text-sm ml-2 text-mosque dark:text-[#06f9d0]">
+                                check
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
 
                       <div className="border-t border-nordic/10 dark:border-white/10 my-1"></div>
 

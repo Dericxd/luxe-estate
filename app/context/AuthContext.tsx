@@ -16,6 +16,7 @@ interface AuthContextType {
   loading: boolean;
   signInWithGoogle: () => Promise<void>;
   signInWithGithub: () => Promise<void>;
+  signInWithPassword: (email: string, password: string) => Promise<void>;
   signOut: () => Promise<void>;
   refreshRole: () => Promise<void>;
   updateUserRole: (userId: string, newRole: UserRole, newStatus?: UserStatus) => Promise<void>;
@@ -251,6 +252,20 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
+  const signInWithPassword = async (email: string, password: string) => {
+    const { data, error } = await supabase.auth.signInWithPassword({
+      email: email.trim().toLowerCase(),
+      password,
+    });
+    if (error) {
+      console.error("Error signing in with email/password:", error.message);
+      throw error;
+    }
+    if (data.session?.user) {
+      await fetchOrEnsureRole(data.session.user, data.session.access_token);
+    }
+  };
+
   const signOut = async () => {
     await syncCookies(null, null);
     const { error } = await supabase.auth.signOut();
@@ -277,6 +292,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         loading,
         signInWithGoogle,
         signInWithGithub,
+        signInWithPassword,
         signOut,
         refreshRole,
         updateUserRole,

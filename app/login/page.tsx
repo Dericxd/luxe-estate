@@ -7,10 +7,13 @@ import { useAuth } from "../context/AuthContext";
 import { useLanguage } from "../i18n/LanguageContext";
 
 export default function LoginPage() {
-  const { user, signInWithGoogle, signInWithGithub } = useAuth();
+  const { user, signInWithGoogle, signInWithGithub, signInWithPassword } = useAuth();
   const { dict } = useLanguage();
   const router = useRouter();
-  const [loadingProvider, setLoadingProvider] = useState<"google" | "github" | null>(null);
+  const [loadingProvider, setLoadingProvider] = useState<"google" | "github" | "email" | null>(null);
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   useEffect(() => {
@@ -47,6 +50,27 @@ export default function LoginPage() {
     }
   };
 
+  const handleEmailLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!email.trim() || !password) return;
+    try {
+      setErrorMessage(null);
+      setLoadingProvider("email");
+      await signInWithPassword(email, password);
+    } catch (err) {
+      const rawMessage = err instanceof Error ? err.message : "";
+      const lower = rawMessage.toLowerCase();
+      if (lower.includes("not confirmed")) {
+        setErrorMessage(dict.login.emailNotConfirmed);
+      } else if (!rawMessage || lower.includes("invalid login")) {
+        setErrorMessage(dict.login.invalidCredentials);
+      } else {
+        setErrorMessage(rawMessage);
+      }
+      setLoadingProvider(null);
+    }
+  };
+
   return (
     <div className="font-display bg-background-light dark:bg-background-dark min-h-screen flex items-center justify-center p-4 antialiased text-nordic dark:text-gray-100 relative overflow-hidden">
       <div className="absolute inset-0 pointer-events-none opacity-40">
@@ -76,6 +100,68 @@ export default function LoginPage() {
               {errorMessage}
             </div>
           )}
+
+          <form onSubmit={handleEmailLogin} className="space-y-4 mb-6">
+            <div>
+              <label className="block text-xs font-semibold text-nordic/80 dark:text-gray-300 mb-1.5">
+                {dict.login.emailLabel}
+              </label>
+              <input
+                type="email"
+                required
+                autoComplete="email"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder={dict.login.emailPlaceholder}
+                disabled={loadingProvider !== null}
+                className="w-full px-3.5 py-2.5 rounded-lg border border-nordic/15 dark:border-mosque/30 bg-white dark:bg-[#1a3833] text-nordic dark:text-white text-sm focus:ring-2 focus:ring-mosque focus:outline-none transition-all disabled:opacity-60"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-nordic/80 dark:text-gray-300 mb-1.5">
+                {dict.login.passwordLabel}
+              </label>
+              <div className="relative">
+                <input
+                  type={showPassword ? "text" : "password"}
+                  required
+                  autoComplete="current-password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder={dict.login.passwordPlaceholder}
+                  disabled={loadingProvider !== null}
+                  className="w-full pl-3.5 pr-10 py-2.5 rounded-lg border border-nordic/15 dark:border-mosque/30 bg-white dark:bg-[#1a3833] text-nordic dark:text-white text-sm focus:ring-2 focus:ring-mosque focus:outline-none transition-all disabled:opacity-60"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((prev) => !prev)}
+                  aria-label={showPassword ? dict.login.hidePassword : dict.login.showPassword}
+                  className="absolute inset-y-0 right-2.5 flex items-center text-nordic/50 dark:text-gray-400 hover:text-mosque cursor-pointer"
+                >
+                  <span className="material-icons text-lg">
+                    {showPassword ? "visibility_off" : "visibility"}
+                  </span>
+                </button>
+              </div>
+            </div>
+
+            <button
+              type="submit"
+              disabled={loadingProvider !== null}
+              className="w-full py-3 rounded-lg bg-mosque hover:bg-mosque/90 text-white font-semibold text-sm transition-all shadow-sm cursor-pointer disabled:opacity-60 disabled:pointer-events-none"
+            >
+              {loadingProvider === "email" ? dict.login.signingIn : dict.login.signInWithEmail}
+            </button>
+          </form>
+
+          <div className="relative flex items-center justify-center mb-6">
+            <div className="border-t border-nordic/10 dark:border-white/10 w-full"></div>
+            <span className="px-3 text-[11px] font-medium uppercase tracking-wider text-nordic/45 dark:text-gray-400 bg-surface dark:bg-[#152e2a] whitespace-nowrap">
+              {dict.login.orContinueWith}
+            </span>
+            <div className="border-t border-nordic/10 dark:border-white/10 w-full"></div>
+          </div>
 
           <div className="space-y-4">
             <button

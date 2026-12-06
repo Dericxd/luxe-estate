@@ -8,6 +8,7 @@ import { LanguageSelector } from "./LanguageSelector";
 import { useLanguage } from "../i18n/LanguageContext";
 import { useAuth } from "../context/AuthContext";
 import { useFavorites } from "../context/FavoritesContext";
+import { RoleRequestModal } from "./RoleRequestModal";
 
 export const Navbar = () => {
   const pathname = usePathname();
@@ -19,6 +20,7 @@ export const Navbar = () => {
   const [menuOpen, setMenuOpen] = useState(false);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [roleRequestModalOpen, setRoleRequestModalOpen] = useState(false);
 
   const dropdownRef = useRef<HTMLDivElement>(null);
   const notificationsRef = useRef<HTMLDivElement>(null);
@@ -225,7 +227,7 @@ export const Navbar = () => {
                         )}
                       </Link>
 
-                      {isAdmin && (
+                      {isAdmin ? (
                         <Link
                           href="/admin"
                           onClick={() => setMenuOpen(false)}
@@ -234,6 +236,18 @@ export const Navbar = () => {
                           <span className="material-icons text-base text-mosque">dashboard</span>
                           <span>{dict.navbar.dashboard}</span>
                         </Link>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMenuOpen(false);
+                            setRoleRequestModalOpen(true);
+                          }}
+                          className="w-full text-left px-4 py-2 text-sm text-nordic-dark dark:text-white hover:bg-nordic-dark/5 dark:hover:bg-white/5 transition-colors flex items-center gap-2 cursor-pointer border-b border-nordic-dark/5 dark:border-white/5"
+                        >
+                          <span className="material-icons text-base text-mosque">upgrade</span>
+                          <span>{dict.navbar.requestRoleUpgrade}</span>
+                        </button>
                       )}
 
                       <button
@@ -325,6 +339,13 @@ export const Navbar = () => {
             )}
           </div>
         </div>
+      )}
+
+      {roleRequestModalOpen && (
+        <RoleRequestModal
+          isOpen={roleRequestModalOpen}
+          onClose={() => setRoleRequestModalOpen(false)}
+        />
       )}
     </nav>
   );
